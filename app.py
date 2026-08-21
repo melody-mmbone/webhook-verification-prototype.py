@@ -1,86 +1,77 @@
-import hmac
-import hashlib
 import json
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
-# Shared secret key for HMAC verification
-WEBHOOK_SECRET = b"supersecretkey1283"
+# Attendees Database (3 required test attendees)
+attendees_db = {
+    "ATT001": {"name": "Alice Smith", "status": "UNCHECKED"},
+    "ATT002": {"name": "Bsob Jones", "status": "UNCHECKED"},
+    "ATT003": {"name": "Charlie Brown", "status": "UNCHECKED"}
+}
 
-# Local stock cache
-inventory_cache = {}
+class SolsticeKioskHandler(BaseHTTPRequestHandler):
 
-def verify_signature(payload: bytes, signature: str) -> bool:
-    """Verifies HMAC SHA-256 signature against raw body bytes."""
-    expected_sig = hmac.new(WEBHOOK_SECRET, payload, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected_sig, signature)
+    def send_json(self, status_code, data):
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(data).encode("utf-8"))
 
-class RefactoredStockHandler(BaseHTTPRequestHandler):
-    
-    # 1. PUSH ARCHITECTURE: Receive real-time webhook updates
+    # POST Endpoints: QR Scan & Webhook Callback
     def do_POST(self):
-        parsed_url = urlparse(self.path)
-        
-        if parsed_url.path == "/webhook":
-            content_length = int(self.headers.get("Content-Length", 0))
-            raw_body = self.rfile.read(content_length)
-            signature = self.headers.get("X-Signature", "")
+        path = urlparse(self.path).path
+        length = int(self.headers.get("Content-Length", 0))
+        payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
 
-            # Verify signature using Assignment 1 recon prototype logic
-            if not verify_signature(raw_body, signature):
-                self.send_response(401)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(b'{"error": "Invalid signature"}')
-                return
+        # 1. QR SCAN: Queues request & updates UI status to PENDING
+        if path == "/scan":
+            attendee_id = payload.get("attendee_id")
+            attendee = attendees_db.get(attendee_id)
 
-            try:
-                payload = json.loads(raw_body.decode("utf-8"))
-                sku = payload.get("sku")
-                quantity = payload.get("quantity")
+            if not attendee:
+                return self.send_json(404, {"error": "Attendee not found"})
 
-                if sku and quantity is not None:
-                    inventory_cache[sku] = quantity
-                    print(f"[WEBHOOK] Real-time cache updated: {sku} -> {quantity}")
-                    
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(b'{"status": "success"}')
-                else:
-                    self.send_response(400)
-                    self.end_headers()
-            except json.JSONDecodeError:
-                self.send_response(400)
-                self.end_headers()
+            # DUPLICATE GUARD: Prevent second badge request
+            if attendee["status"] in ["PRINT_PENDING", "CHECKED_IN"]:
+                return self.send_json(409, {
+                    "error": "Duplicate scan rejected. Badge already requested or printed.",
+                    "status": attendee["status"]
+                })
 
-    # 2. QUERY ENDPOINT: Support queries read from cache
+            # Transition state & publish to mock queue
+            attendee["status"] = "PRINT_PENDING"
+            print(f"[MQ-PUBLISH] Print job dispatched for {attendee_id}")
+
+            return self.send_json(202, {
+                "message": "Badge print request queued",
+                "ui_status": "PENDING",
+                "attendee_id": attendee_id
+            })
+
+        # 2. WEBHOOK: Async callback from vendor printer
+        elif path == "/webhook/print-completed":
+            attendee_id = payload.get("attendee_id")
+            print_status = payload.get("status")
+            attendee = attendees_db.get(attendee_id)
+
+            if attendee and print_status == "SUCCESS":
+                attendee["status"] = "CHECKED_IN"
+                print(f"[WEBHOOK] Confirmation received for {attendee_id}. UI: CHECKED_IN")
+                return self.send_json(200, {"status": "updated", "ui_status": "CHECKED_IN"})
+
+            return self.send_json(400, {"error": "Invalid payload"})
+
+    # GET Endpoint: Query UI status
     def do_GET(self):
-        parsed_url = urlparse(self.path)
-        
-        if parsed_url.path == "/stock":
-            query_params = parse_qs(parsed_url.query)
-            sku = query_params.get("sku", [None])[0]
-            
-            stock_level = inventory_cache.get(sku)
-            
-            if stock_level is not None:
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                res = json.dumps({"sku": sku, "in_stock": stock_level > 0, "quantity": stock_level})
-                self.wfile.write(res.encode("utf-8"))
-            else:
-                self.send_response(404)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(b'{"error": "SKU not found in cache"}')
+        parsed = urlparse(self.path)
+        if parsed.path == "/attendee":
+            attendee_id = parse_qs(parsed.query).get("id", [None])[0]
+            attendee = attendees_db.get(attendee_id)
+            if attendee:
+                return self.send_json(200, {"attendee_id": attendee_id, **attendee})
+            return self.send_json(404, {"error": "Not found"})
 
 if __name__ == "__main__":
-    # DEPRECATED: Polling thread removed in favor of push webhooks
-    server = HTTPServer(("localhost", 8080), RefactoredStockHandler)
-    print("[SERVER] Push Webhook & Query service running on http://localhost:8080")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\n[SERVER] Shutting down...")
+    server = HTTPServer(("localhost", 8080), SolsticeKioskHandler)
+    print("[SERVER] Solstice Kiosk Service running on http://localhost:8080")
+    server.serve_forever()
